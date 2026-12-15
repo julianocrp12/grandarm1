@@ -27,14 +27,23 @@ const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZ
 const TABLE_NAME = 'ordens_servico';
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
+let _versao=null;
 async function dbLoad() {
-  const {data,error} = await sb.from(TABLE_NAME).select('data').eq('id','main').maybeSingle();
+  const {data,error} = await sb.from(TABLE_NAME).select('data,updated_at').eq('id','main').maybeSingle();
   if(error) throw error;
+  _versao = data ? data.updated_at : null;
   return data ? data.data : [];
 }
-async function dbSave(ordens) {
-  const {error} = await sb.from(TABLE_NAME).upsert({id:'main',data:ordens,updated_at:new Date().toISOString()});
+async function dbVersao() {
+  const {data,error} = await sb.from(TABLE_NAME).select('updated_at').eq('id','main').maybeSingle();
   if(error) throw error;
+  return data ? data.updated_at : null;
+}
+async function dbSave(ordens) {
+  const agora = new Date().toISOString();
+  const {error} = await sb.from(TABLE_NAME).upsert({id:'main',data:ordens,updated_at:agora});
+  if(error) throw error;
+  _versao = agora;
 }
 
 const ADMIN = 'Juliano Ribeiro';
@@ -189,7 +198,7 @@ function App(){
   const loadOrdens=React.useCallback(async()=>{
     setLoading(true);setSyncErr('');
     try{setOrdens(await dbLoad());}
-    catch(e){setSyncErr('Erro ao conectar com o banco.');setOrdens([]);}
+    catch(e){setSyncErr('Erro ao conectar com o banco.');setOrdens(prev=>prev||[]);}
     finally{setLoading(false);}
   },[]);
 
@@ -198,7 +207,10 @@ function App(){
   // Auto-refresh a cada 2 minutos
   React.useEffect(()=>{
     if(!usuario) return;
-    const timer=setInterval(()=>{if(!saving) loadOrdens();},2*60*1000);
+    const timer=setInterval(async()=>{
+      if(saving||document.hidden) return;
+      try{const v=await dbVersao();if(v!==_versao){setOrdens(await dbLoad());}}catch(e){}
+    },2*60*1000);
     return()=>clearInterval(timer);
   },[usuario,saving,loadOrdens]);
 
