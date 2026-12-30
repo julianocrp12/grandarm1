@@ -39,11 +39,19 @@ async function dbVersao() {
   if(error) throw error;
   return data ? data.updated_at : null;
 }
-async function dbSave(ordens) {
+// Salva só se ninguém salvou antes de nós (updated_at igual ao que lemos). Retorna true/false.
+async function dbSaveCAS(ordens) {
   const agora = new Date().toISOString();
-  const {error} = await sb.from(TABLE_NAME).upsert({id:'main',data:ordens,updated_at:agora});
-  if(error) throw error;
+  if(_versao===null){
+    const {error} = await sb.from(TABLE_NAME).insert({id:'main',data:ordens,updated_at:agora});
+    if(error){ if(String(error.code)==='23505') return false; throw error; }
+  } else {
+    const {data,error} = await sb.from(TABLE_NAME).update({data:ordens,updated_at:agora}).eq('id','main').eq('updated_at',_versao).select('id');
+    if(error) throw error;
+    if(!data||data.length===0) return false;
+  }
   _versao = agora;
+  return true;
 }
 
 const ADMIN = 'Juliano Ribeiro';
@@ -204,21 +212,43 @@ function App(){
 
   React.useEffect(()=>{if(usuario) loadOrdens();},[usuario,loadOrdens]);
 
-  // Auto-refresh a cada 2 minutos
+  // Verifica a cada 15s se alguém alterou (consulta minúscula); só baixa se mudou
   React.useEffect(()=>{
     if(!usuario) return;
-    const timer=setInterval(async()=>{
+    const checar=async()=>{
       if(saving||document.hidden) return;
-      try{const v=await dbVersao();if(v!==_versao){setOrdens(await dbLoad());}}catch(e){}
-    },2*60*1000);
-    return()=>clearInterval(timer);
+      try{const v=await dbVersao();if(v!==_versao){const d=await dbLoad();ordensRef.current=d;setOrdens(d);}}catch(e){}
+    };
+    const timer=setInterval(checar,15*1000);
+    const onVis=()=>{if(!document.hidden) checar();};
+    document.addEventListener('visibilitychange',onVis);
+    return()=>{clearInterval(timer);document.removeEventListener('visibilitychange',onVis);};
   },[usuario,saving,loadOrdens]);
 
-  const persist=React.useCallback(async next=>{
-    setOrdens(next);setSaving(true);setSyncErr('');
-    try{await dbSave(next);}
-    catch(e){setSyncErr('Erro ao salvar.');}
-    finally{setSaving(false);}
+  // persist recebe uma FUNÇÃO (lista atual -> lista nova). Se alguém salvou antes,
+  // baixa a versão mais recente, reaplica a alteração em cima dela e tenta de novo (nada é sobrescrito).
+  const ordensRef=React.useRef(null);
+  React.useEffect(()=>{ordensRef.current=ordens;},[ordens]);
+  const filaRef=React.useRef(Promise.resolve());
+  const persist=React.useCallback(fn=>{
+    const base0=ordensRef.current||[];
+    const otimista=fn(base0);
+    ordensRef.current=otimista;setOrdens(otimista);
+    filaRef.current=filaRef.current.then(async()=>{
+      setSaving(true);setSyncErr('');
+      try{
+        let base=base0,ok=false;
+        for(let t=0;t<6&&!ok;t++){
+          if(t>0) base=await dbLoad();
+          const next=fn(base);
+          ok=await dbSaveCAS(next);
+          if(ok){ordensRef.current=next;setOrdens(next);}
+        }
+        if(!ok) setSyncErr('Muitas alterações ao mesmo tempo. Atualize a página (Ctrl+F5) e confira.');
+      }catch(e){setSyncErr('Erro ao salvar.');}
+      finally{setSaving(false);}
+    });
+    return filaRef.current;
   },[]);
 
   function entrar(){const n=nomeInput.trim();if(!n) return;localStorage.setItem(USER_KEY,n);setUsuario(n);}
@@ -240,13 +270,18 @@ function App(){
           if(fileInputRef.current) fileInputRef.current.value='';return;
         }
       }
-      let sub=0,add=0,next=[...current];
-      for(const nova of novas){
-        const idx=nova.osNumero?next.findIndex(o=>o.osNumero===nova.osNumero):-1;
-        if(idx>=0){next[idx]={...nova,id:next[idx].id,status:next[idx].status};sub++;}
-        else{next=[nova,...next];add++;}
-      }
-      await persist(next);
+      let sub=0,add=0;
+      const aplicar=base=>{
+        let next=[...base];
+        for(const nova of novas){
+          const idx=nova.osNumero?next.findIndex(o=>o.osNumero===nova.osNumero):-1;
+          if(idx>=0){next[idx]={...nova,id:next[idx].id,status:next[idx].status};}
+          else{next=[nova,...next];}
+        }
+        return next;
+      };
+      for(const nova of novas){ if(nova.osNumero&&current.some(o=>o.osNumero===nova.osNumero)) sub++; else add++; }
+      await persist(aplicar);
       const p=[];if(add) p.push(`${add} nova(s)`);if(sub) p.push(`${sub} atualizada(s)`);
       setUploadMsg(`Importação concluída: ${p.join(', ')}.`);
     }
@@ -262,7 +297,7 @@ function App(){
       setConfirmModal({ordemId,produtoId,materialId,patchData,valorAnterior:m?.quantidadeEntregue||''});
       return;
     }
-    persist(ordens.map(o=>o.id!==ordemId?o:{...o,produtos:o.produtos.map(p=>p.id!==produtoId?p:{
+    persist(cur=>cur.map(o=>o.id!==ordemId?o:{...o,produtos:o.produtos.map(p=>p.id!==produtoId?p:{
       ...p,materiais:p.materiais.map(m=>m.id===materialId?{...m,...patchData}:m)
     })}));
   }
@@ -270,7 +305,7 @@ function App(){
   function confirmarAlteracao(){
     if(!confirmModal) return;
     const {ordemId,produtoId,materialId,patchData}=confirmModal;
-    persist(ordens.map(o=>o.id!==ordemId?o:{...o,produtos:o.produtos.map(p=>p.id!==produtoId?p:{
+    persist(cur=>cur.map(o=>o.id!==ordemId?o:{...o,produtos:o.produtos.map(p=>p.id!==produtoId?p:{
       ...p,materiais:p.materiais.map(m=>m.id===materialId?{...m,...patchData}:m)
     })}));
     setConfirmModal(null);
@@ -285,20 +320,20 @@ function App(){
   }
 
   function toggleStatus(ordemId){
-    persist(ordens.map(o=>o.id!==ordemId?o:{...o,status:o.status==='Finalizada'?'Em andamento':'Finalizada'}));
+    persist(cur=>cur.map(o=>o.id!==ordemId?o:{...o,status:o.status==='Finalizada'?'Em andamento':'Finalizada'}));
   }
   function updateDataEntrega(ordemId,novaData){
     if(!admin) return;
-    persist(ordens.map(o=>o.id!==ordemId?o:{...o,dataEntrega:novaData}));
+    persist(cur=>cur.map(o=>o.id!==ordemId?o:{...o,dataEntrega:novaData}));
   }
   function excluirOrdem(ordemId){
     if(!admin) return;
     if(!window.confirm('Excluir esta O.S.? Ação irreversível.')) return;
-    persist(ordens.filter(o=>o.id!==ordemId));
+    persist(cur=>cur.filter(o=>o.id!==ordemId));
   }
   function deletarMaterialManual(ordemId,produtoId,materialId){
     if(!window.confirm('Excluir este item manual?')) return;
-    persist(ordens.map(o=>o.id!==ordemId?o:{...o,produtos:o.produtos.map(p=>p.id!==produtoId?p:{
+    persist(cur=>cur.map(o=>o.id!==ordemId?o:{...o,produtos:o.produtos.map(p=>p.id!==produtoId?p:{
       ...p,materiais:p.materiais.filter(m=>m.id!==materialId)
     }).filter(p=>p.materiais.length>0)}));
   }
@@ -307,7 +342,7 @@ function App(){
     const novoMat={id:uid(),descricao:addNome.trim(),quantidadePedida:parseFloat(addQtd)||0,unidade:addUnid,
       setorOriginal:'',check:false,quantidadeEntregue:addQtd||'',setorEntregue:'',
       observacao:'Adicionado manualmente',colaborador:'',dataBaixa:'',dataHoraEntrega:'',manual:true};
-    const next=ordens.map(o=>{
+    const next=cur=>cur.map(o=>{
       if(o.osNumero!==addOS) return o;
       const temManual=o.produtos.find(p=>p.nome==='Manual');
       if(temManual) return {...o,produtos:o.produtos.map(p=>p.nome==='Manual'?{...p,materiais:[...p.materiais,novoMat]}:p)};
